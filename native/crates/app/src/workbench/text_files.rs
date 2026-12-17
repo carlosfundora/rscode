@@ -851,10 +851,11 @@ impl Workbench {
         // from a folder it shows draws it again; so does a shown folder deleted or added itself, a workspace folder
         // above all, whose parent the tree does not show and whose deleted children `coalesce` drops.
         if let Some(tree) = self.folder.as_ref() {
-            // A `.gitignore` edit or a folder's change lists the rows again for `key_context` too.
+            // The settled watcher reports existing touched paths as Updated, including newly created entries.
+            // Repaint only when the change affects a shown folder or one of its immediate rows.
             tree.invalidate_rows();
             let shown = |folder: &Path| tree.is_expanded(folder) || tree.workspace.folders.iter().any(|root| root.fs_path() == folder);
-            if changes.iter().any(|change| change.kind != ChangeType::Updated && (shown(&change.path) || change.path.parent().is_some_and(shown))) {
+            if changes.iter().any(|change| shown(&change.path) || change.path.parent().is_some_and(shown)) {
                 cx.notify();
             }
         }
