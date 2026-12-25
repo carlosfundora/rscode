@@ -32,9 +32,13 @@ pub struct Change {
 /// DELETE dropped, DELETE then CREATE turned into CHANGE, and no DELETE below a deleted folder.
 pub fn coalesce(events: impl IntoIterator<Item = Change>) -> Vec<Change> {
     let mut coalesced: Vec<Option<Change>> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut by_key: HashMap<std::ffi::OsString, usize> = HashMap::new();
     for event in events {
-        let key = event.path.to_string_lossy().to_lowercase();
+        // Two byte-distinct Linux paths must never collide through a replacement character.
+        let key = event.path.to_str().map_or_else(
+            || event.path.as_os_str().to_owned(),
+            |path| path.to_lowercase().into(),
+        );
         let Some(&index) = by_key.get(&key) else {
             by_key.insert(key, coalesced.len());
             coalesced.push(Some(event));
@@ -110,7 +114,48 @@ impl Watch {
 }
 
 /// notify's watcher; `notify::NullWatcher` while a restart has released the failed one and not made the next.
-type Backend = Box<dyn notify::Watcher + Send>;
+struct Backend {
+    native: Box<dyn notify::Watcher + Send>,
+    #[cfg(target_os = "linux")]
+    shared: HashMap<PathBuf, shared_tree::Feed>,
+    #[cfg(target_os = "linux")]
+    handler: Option<Handler>,
+}
+
+impl Backend {
+    fn null() -> Self {
+        Self {
+            native: Box::new(notify::NullWatcher),
+            #[cfg(target_os = "linux")]
+            shared: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            handler: None,
+        }
+    }
+
+    fn watch(&mut self, root: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        #[cfg(target_os = "linux")]
+        if mode == RecursiveMode::Recursive
+            && root.is_absolute()
+            && !cfg!(test)
+            && let Some(handler) = &self.handler
+            && !handler.shared_failed.lock().unwrap().contains(root)
+            && let Ok(feed) = shared_tree::Feed::start(root, handler.clone())
+        {
+            self.shared.insert(root.to_owned(), feed);
+            return Ok(());
+        }
+        self.native.watch(root, mode)
+    }
+
+    fn unwatch(&mut self, root: &Path) -> notify::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.shared.remove(root).is_some() {
+            return Ok(());
+        }
+        self.native.unwatch(root)
+    }
+}
 
 type Callback = Mutex<Option<Box<dyn Fn(Vec<Change>) + Send>>>;
 type OnChanges = Arc<Callback>;
@@ -218,7 +263,7 @@ impl Watcher {
         let errors: Arc<Errors> = Arc::default();
         let recursive_roots: Arc<RecursiveRoots> = Arc::default();
         let restart_target: Arc<OnceLock<Polled>> = Arc::default();
-        let handler = Handler { sender, errors: errors.clone(), recursive_roots: recursive_roots.clone(), restarts: Arc::default(), backend: 0, restart_target: restart_target.clone() };
+        let handler = Handler { sender, errors: errors.clone(), recursive_roots: recursive_roots.clone(), restarts: Arc::default(), #[cfg(target_os = "linux")] shared_failed: Arc::default(), backend: 0, restart_target: restart_target.clone() };
         let fs_events = Arc::new(Mutex::new(notify_backend(handler)?));
         let batch_watches = watches.clone();
         let on_changes: OnChanges = Arc::new(Mutex::new(Some(Box::new(on_changes))));
@@ -522,6 +567,193 @@ pub fn is_watch_limit(error: &WatchError) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod shared_tree {
+    use super::*;
+    use std::ffi::OsString;
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+
+    pub(super) struct Feed {
+        child: Arc<Mutex<Child>>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Record {
+        Ready { sequence: u64 },
+        Changes { sequence: u64, paths: Vec<Vec<u8>> },
+        Rescan { sequence: u64 },
+    }
+
+    impl Feed {
+        pub(super) fn start(root: &Path, handler: Handler) -> std::io::Result<Self> {
+            let mut child = Command::new("rs_watcher")
+                .arg("watch-tree")
+                .arg(root)
+                .arg("--json")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let stdout = child.stdout.take().expect("shared watcher stdout is piped");
+            let feed = Self { child: Arc::new(Mutex::new(child)), stopped: Arc::default() };
+            let child = feed.child.clone();
+            let stopped = feed.stopped.clone();
+            let root = root.to_owned();
+            std::thread::Builder::new().name("file-watcher-shared".into()).spawn(move || {
+                read_feed(&root, BufReader::new(stdout), &stopped, &handler);
+                {
+                    let mut child = child.lock().unwrap();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if !stopped.load(Ordering::Acquire)
+                    && handler.backend == handler.restarts.load(Ordering::SeqCst)
+                {
+                    handler.shared_failed.lock().unwrap().insert(root.clone());
+                    activate_fallback(&root, &handler);
+                }
+            })?;
+            Ok(feed)
+        }
+    }
+
+    impl Drop for Feed {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            let _ = self.child.lock().unwrap().kill();
+        }
+    }
+
+    fn activate_fallback(root: &Path, handler: &Handler) {
+        let Some(polled) = handler.restart_target.get() else { return };
+        let (Some(watches), Some(backend)) = (polled.watches.upgrade(), polled.fs_events.upgrade()) else { return };
+        let mut watches = watches.lock().unwrap();
+        let mut backend = backend.lock().unwrap();
+        if backend.handler.as_ref().is_none_or(|current| current.backend != handler.backend)
+            || backend.shared.remove(root).is_none()
+        {
+            return;
+        }
+        if let Err(error) = register(&mut backend, root, true, &handler.errors) {
+            eprintln!("[File Watcher] {}: {error}", root.display());
+            for watch in watches.values_mut().filter(|watch| watch.root == root) {
+                watch.set(Started::Suspended { missing: !root.exists() });
+            }
+            drop(backend);
+            drop(watches);
+            if let Err(error) = poll_suspended(polled.clone()) {
+                eprintln!("[File Watcher] {error}");
+            }
+            invalidate(root, handler, "shared tree feed disconnected; native watch could not be armed");
+        } else {
+            // Reconcile only after native notifications cover the handoff gap.
+            drop(backend);
+            drop(watches);
+            invalidate(root, handler, "shared tree feed disconnected; switched to native notifications");
+        }
+    }
+
+    fn relative(raw: Vec<u8>) -> Option<PathBuf> {
+        if raw.contains(&0) || raw.split(|&byte| byte == b'/').any(|part| part.is_empty() || part == b"." || part == b"..") {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_vec(raw)))
+    }
+
+    fn invalidate(root: &Path, handler: &Handler, reason: &str) {
+        let kind = if matches!(root.try_exists(), Ok(false)) { ChangeType::Deleted } else { ChangeType::Updated };
+        let _ = handler.sender.send(Change { path: root.to_owned(), kind });
+        report(&handler.errors, &unexpected(notify::Error::generic(reason).add_path(root.to_owned())));
+    }
+
+    fn read_feed(root: &Path, mut input: impl BufRead, stopped: &AtomicBool, handler: &Handler) {
+        let mut sequence = None::<u64>;
+        let mut line = Vec::new();
+        // The producer's maximum encoded JSON frame is 512 KiB.
+        while !stopped.load(Ordering::Acquire) {
+            line.clear();
+            if (&mut input).take(512 * 1024 + 1).read_until(b'\n', &mut line).is_err()
+                || line.last() != Some(&b'\n') || line.len() > 512 * 1024 + 1
+            {
+                return;
+            }
+            let Ok(record) = serde_json::from_slice::<Record>(&line) else { return };
+            match record {
+                Record::Ready { sequence: 0 } if sequence.is_none() => {
+                    sequence = Some(0);
+                    let _ = handler.sender.send(Change { path: root.to_owned(), kind: ChangeType::Updated });
+                }
+                Record::Changes { sequence: next, paths } if sequence.and_then(|n| n.checked_add(1)) == Some(next) => {
+                    let Some(paths) = paths.into_iter().map(relative).collect::<Option<Vec<_>>>() else { return };
+                    sequence = Some(next);
+                    for rel in paths {
+                        let path = root.join(rel);
+                        let kind = match path.symlink_metadata() {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ChangeType::Deleted,
+                            // The settled feed conveys touched paths, not a proof of creation.
+                            _ => ChangeType::Updated,
+                        };
+                        let _ = handler.sender.send(Change { path, kind });
+                    }
+                }
+                Record::Rescan { sequence: next } if sequence.and_then(|n| n.checked_add(1)) == Some(next) => {
+                    sequence = Some(next);
+                    invalidate(root, handler, "shared tree feed requires reconciliation");
+                }
+                _ => return,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn watcher_shared_tree_keeps_byte_distinct_paths() {
+        let changes = [254, 255].map(|byte| Change {
+            path: PathBuf::from(OsString::from_vec(vec![byte])),
+            kind: ChangeType::Updated,
+        });
+        assert_eq!(coalesce(changes.clone()), changes);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn watcher_shared_tree_orders_barriers_and_rejects_unsafe_paths() {
+        let (sender, receiver) = channel();
+        let handler = Handler {
+            sender,
+            errors: Arc::default(),
+            recursive_roots: Arc::default(),
+            restarts: Arc::default(),
+            shared_failed: Arc::default(),
+            backend: 0,
+            restart_target: Arc::default(),
+        };
+        let root = std::env::temp_dir();
+        let input = br#"{"kind":"ready","sequence":0}
+{"kind":"changes","sequence":1,"paths":[[255,255,255,255,255,255,255,255]]}
+{"kind":"rescan","sequence":2}
+{"kind":"changes","sequence":3,"paths":[[46,46,47,120],[111,107]]}
+"#;
+        read_feed(&root, input.as_slice(), &AtomicBool::new(false), &handler);
+        let events: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], Change { path: root.clone(), kind: ChangeType::Updated });
+        assert_eq!(events[1].path, root.join(OsString::from_vec(vec![255; 8])));
+        assert_eq!(events[2], events[0]);
+        read_feed(&root, br#"{"kind":"ready","sequence":0}
+{"kind":"changes","sequence":2,"paths":[[120]]}
+"#.as_slice(), &AtomicBool::new(false), &handler);
+        assert_eq!(receiver.try_recv().unwrap().path, root);
+        assert!(receiver.try_recv().is_err());
+    }
+
+}
+
 /// Returns false for a recursive watch's limit after the first: notify reports it once per batch of folders created
 /// past the limit, parcelWatcher.ts once (`enospcErrorLogged`).
 fn report(errors: &Errors, error: &notify::Error) -> bool {
@@ -558,10 +790,19 @@ fn mode(recursive: bool) -> RecursiveMode {
 /// deletion and move), never an open or a close. notify's default also asks inotify for every open and every close
 /// after a write (`Access` events, which `Handler` drops): a `git status` in a watched workspace opened every folder
 /// and many files below it, hundreds of events that woke notify's thread for nothing.
-fn notify_backend(handler: impl notify::EventHandler) -> notify::Result<Backend> {
+fn native_backend(handler: impl notify::EventHandler) -> notify::Result<Box<dyn notify::Watcher + Send>> {
     let config = notify::Config::default().with_follow_symlinks(false).with_event_kinds(notify::EventKindMask::CORE);
-    let watcher = <notify::RecommendedWatcher as notify::Watcher>::new(handler, config)?;
-    Ok(Box::new(watcher))
+    Ok(Box::new(<notify::RecommendedWatcher as notify::Watcher>::new(handler, config)?))
+}
+
+fn notify_backend(handler: Handler) -> notify::Result<Backend> {
+    Ok(Backend {
+        native: native_backend(handler.clone())?,
+        #[cfg(target_os = "linux")]
+        shared: HashMap::new(),
+        #[cfg(target_os = "linux")]
+        handler: Some(handler),
+    })
 }
 
 fn covered_by_recursive(watches: &HashMap<u64, Watch>, real_path: &Path) -> bool {
@@ -579,6 +820,8 @@ struct Handler {
     recursive_roots: Arc<RecursiveRoots>,
     /// `restartCounter`, over every backend the watcher had; one past `MAX_RESTARTS` once it gave up.
     restarts: Arc<AtomicUsize>,
+    #[cfg(target_os = "linux")]
+    shared_failed: Arc<Mutex<HashSet<PathBuf>>>,
     /// The restarts before this handler's backend was made.
     backend: usize,
     /// The watcher to restart, set once `Watcher::new` made it.
@@ -624,7 +867,7 @@ impl Handler {
         // watch is registered meanwhile, so none is taken as covered by the failed one.
         {
             let mut watches = watches.lock().unwrap();
-            drop(std::mem::replace(&mut *fs_events.lock().unwrap(), Box::new(notify::NullWatcher)));
+            drop(std::mem::replace(&mut *fs_events.lock().unwrap(), Backend::null()));
             for watch in watches.values_mut() {
                 watch.registered = false;
             }
@@ -773,7 +1016,7 @@ mod tests {
 
     /// A handler for `watcher`'s first backend, as `Watcher::new` gives notify, sending its changes to `sender`.
     fn handler_of(watcher: &Watcher, sender: Sender<Change>) -> Handler {
-        Handler { sender, errors: watcher.errors.clone(), recursive_roots: watcher.recursive_roots.clone(), restarts: Arc::default(), backend: 0, restart_target: watcher.restart_target.clone() }
+        Handler { sender, errors: watcher.errors.clone(), recursive_roots: watcher.recursive_roots.clone(), restarts: Arc::default(), #[cfg(target_os = "linux")] shared_failed: Arc::default(), backend: 0, restart_target: watcher.restart_target.clone() }
     }
 
     /// A file read in a watched folder raises nothing in notify's backend; a write still does.
@@ -784,7 +1027,7 @@ mod tests {
         let file = dir.join("read.txt");
         std::fs::write(&file, "content").unwrap();
         let (sender, receiver) = channel::<notify::Result<notify::Event>>();
-        let mut backend = notify_backend(sender).unwrap();
+        let mut backend = native_backend(sender).unwrap();
         backend.watch(&dir, RecursiveMode::Recursive).unwrap();
         let _ = std::fs::read_dir(&dir).unwrap().count();
         let _ = std::fs::read_to_string(&file).unwrap();
@@ -817,7 +1060,7 @@ mod tests {
         let dir = root.join(&component).join(&component).join(&component);
         std::fs::create_dir_all(&dir).unwrap();
         let (sender, _receiver) = channel::<notify::Result<notify::Event>>();
-        let mut backend = notify_backend(sender).unwrap();
+        let mut backend = native_backend(sender).unwrap();
         let watched = backend.watch(&dir, RecursiveMode::Recursive);
         drop(backend);
         std::fs::remove_dir_all(&root).unwrap();
